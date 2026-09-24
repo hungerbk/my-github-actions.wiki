@@ -185,31 +185,122 @@ Function / Component / Variable
 
 ---
 
-## 7. API 오류 처리
+## 7. API 오류 처리 및 Fallback
 
-Gemini API 호출 실패가 정상적인 리뷰 완료로 처리되지 않도록 HTTP 응답 상태를 확인합니다.
+Gemini API의 일시적인 오류로 인해 코드 리뷰 전체가 실패하는 것을 줄이기 위해 오류 유형에 따라 재시도 및 Fallback 전략을 적용했습니다.
+
+### 일시적인 API 오류 재시도
+
+실제 사용 과정에서 Gemini API의 높은 요청량으로 인해 `503 Service Unavailable` 오류가 간헐적으로 발생했습니다.
+
+```
+Gemini API error (503):
+This model is currently experiencing high demand.
+```
+
+이러한 오류는 코드나 API Key의 문제가 아니라 일시적인 서버 상태로 인해 발생할 수 있으므로 즉시 Workflow를 실패시키는 대신 재시도하도록 변경했습니다.
+
+현재 다음 HTTP 상태를 재시도 대상으로 처리합니다.
+
+* `429 Too Many Requests` — 요청 제한 또는 일시적인 Rate Limit
+* `503 Service Unavailable` — 모델의 일시적인 과부하 또는 서비스 가용성 문제
 
 ```javascript
-if (!response.ok) {
-  core.setFailed(
-    `Gemini API error (${response.status}): ${
-      data.error?.message || 'Unknown error'
-    }`
-  );
+const MAX_ATTEMPTS = 3;
+const RETRYABLE_STATUS = [429, 503];
+```
 
-  return;
+재시도 간격에는 Exponential Backoff를 적용했습니다.
+
+```javascript
+const delay = 2 ** attempt * 5000;
+```
+
+이에 따라 첫 번째 실패 후 5초, 두 번째 실패 후 10초를 기다린 뒤 다시 요청합니다.
+
+일시적인 장애 상황에서 연속으로 API를 호출하는 대신 요청 간격을 점차 늘려 모델이 다시 사용 가능한 상태가 될 시간을 확보합니다.
+
+### Fallback 모델 적용
+
+재시도를 적용한 이후에도 `503` 오류가 반복적으로 발생하는 경우가 있었습니다.
+
+Primary 모델의 일시적인 가용성 문제 때문에 PR 리뷰 자체가 누락되는 것을 줄이기 위해 별도의 Fallback 모델을 사용하도록 구성했습니다.
+
+```javascript
+const PRIMARY_MODEL = 'gemini-3.6-flash';
+const FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+```
+
+동작 순서는 다음과 같습니다.
+
+```
+Primary Model
+     │
+     ├─ 성공 ──────────────→ 리뷰 작성
+     │
+     └─ 429 / 503
+            │
+            ↓
+       최대 3회 시도
+            │
+            ↓
+       반복 실패
+            │
+            ↓
+      Fallback Model
+            │
+            ├─ 성공 ───────→ 리뷰 작성
+            │
+            └─ 실패 ───────→ Workflow 실패
+```
+
+평상시에는 Primary 모델을 사용하여 리뷰 품질을 유지하고, 일시적인 장애가 반복되는 경우에만 상대적으로 가벼운 모델을 Fallback으로 사용합니다.
+
+이를 통해 특정 모델의 일시적인 가용성 문제로 인해 코드 리뷰 전체가 실패하는 상황을 줄였습니다.
+
+### 오류 유형에 따른 처리
+
+모든 API 오류에 대해 Fallback을 시도하지는 않습니다.
+
+`401`, `403`과 같이 API Key나 권한 설정에서 발생하는 오류는 모델을 변경해도 해결되지 않으므로 즉시 실패 처리합니다.
+
+반면 `429`, `503`과 같이 일시적으로 복구될 가능성이 있는 오류에 대해서만 재시도 후 Fallback 모델을 호출합니다.
+
+네트워크 요청 자체가 실패한 경우에도 일정 횟수 재시도하며, 반복적으로 실패하면 Fallback 모델을 한 번 더 시도합니다.
+
+이를 통해 설정 오류와 일시적인 서비스 오류를 구분하여 불필요한 API 호출을 줄였습니다.
+
+### 비정상 API 응답 처리
+
+API 장애 상황에서는 항상 정상적인 JSON 응답이 반환된다고 가정할 수 없기 때문에 응답을 먼저 문자열로 읽은 뒤 JSON 변환을 시도합니다.
+
+```javascript
+const responseText = await response.text();
+
+try {
+  data = responseText
+    ? JSON.parse(responseText)
+    : {};
+} catch {
+  data = {
+    error: {
+      message: responseText || 'Invalid JSON response'
+    }
+  };
 }
 ```
 
-API Key 오류, Rate Limit, 서버 오류 등이 발생하면 GitHub Actions 자체를 실패 상태로 만들어 원인을 확인할 수 있도록 했습니다.
+JSON 형식이 아닌 응답이 반환되더라도 파싱 과정에서 Workflow가 예기치 않게 종료되지 않고 실제 응답 내용을 오류 메시지로 확인할 수 있도록 했습니다.
 
-또한 Gemini가 정상적인 HTTP 응답을 반환했지만 실제 리뷰 텍스트를 생성하지 않은 경우도 별도로 확인합니다.
+### 리뷰 결과 검증
+
+API 요청이 성공하더라도 실제 리뷰 텍스트가 생성되지 않을 가능성을 별도로 처리합니다.
 
 ```javascript
 if (!review) {
   core.setFailed(
     `Gemini returned no review. Finish reason: ${
-      data.candidates?.[0]?.finishReason || 'unknown'
+      result.data.candidates?.[0]?.finishReason || 'unknown'
     }`
   );
 
@@ -217,7 +308,8 @@ if (!review) {
 }
 ```
 
-이를 통해 AI 리뷰가 생성되지 않았는데도 Workflow가 성공으로 표시되는 상황을 방지했습니다.
+이를 통해 API 요청 성공 여부와 실제 코드 리뷰 생성 여부를 구분하고, 리뷰가 생성되지 않았는데도 Workflow가 성공으로 표시되는 상황을 방지했습니다.
+
 
 ---
 
@@ -225,14 +317,23 @@ if (!review) {
 
 여러 프로젝트에서 동일한 코드 리뷰 로직을 사용할 수 있도록 GitHub Actions의 `workflow_call`을 사용했습니다.
 
-각 프로젝트에서는 실제 리뷰 로직을 복사하지 않고 다음과 같이 중앙 Workflow만 호출합니다.
+각 프로젝트에서는 실제 리뷰 로직을 복사하지 않고 필요한 권한과 Secret을 설정한 뒤 중앙 Workflow를 호출합니다.
 
-```yaml
+```
+permissions:
+  contents: read
+  pull-requests: write
+
 jobs:
   ai-review:
     uses: hungerbk/my-github-actions/.github/workflows/ai-review.yml@main
     secrets:
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+
 ```
 
-따라서 리뷰 프롬프트나 모델, 오류 처리 방식을 변경해야 할 경우 중앙 Workflow 하나만 수정하면 이를 사용하는 프로젝트에도 동일한 변경 사항을 적용할 수 있습니다.
+Reusable Workflow는 호출한 Workflow보다 높은 권한을 자체적으로 획득할 수 없습니다.
+
+AI 리뷰 결과를 PR에 코멘트로 작성하기 위해 pull-requests: write 권한이 필요하므로, Reusable Workflow뿐 아니라 이를 호출하는 프로젝트에서도 해당 권한을 명시합니다.
+
+따라서 리뷰 프롬프트나 모델, 재시도 및 Fallback 전략 등을 변경해야 할 경우 중앙 Workflow 하나만 수정하면 이를 사용하는 프로젝트에도 동일한 변경 사항을 적용할 수 있습니다.
